@@ -14,6 +14,7 @@
 import asyncio
 import base64
 import collections
+import hmac
 import json
 import re
 import logging
@@ -29,7 +30,7 @@ import websockets
 from aiohttp import ClientSession, ClientTimeout
 
 LOG = logging.getLogger("atom")
-BRIDGE_VERSION = "1.21.4"
+BRIDGE_VERSION = "1.23.0"
 
 # Koprunun kullandigi ekran ozellikleri icin gereken EN DUSUK firmware.
 # Kopru firmware'den daha sik guncelleniyor; surumlerin birebir esit olmasi
@@ -123,6 +124,8 @@ AYAR_KAYDI = {
                             "ad": "goz rengi"},
     "yuz_agiz_renk":       {"tip": "renk",  "alan": "agiz_renk", "sonra": "renk",
                             "ad": "agiz rengi", "bos_olabilir": True},
+    "imu_cift_tik_uyandir": {"tip": "bool", "alan": "imu_cift_tik", "sonra": "jest",
+                            "ad": "cift tik ile uyandirma"},
     "ortam_enabled":       {"tip": "bool",  "alan": "ortam_on",  "sonra": "ortam",
                             "ad": "saat ekrani"},
     "ortam_hava_goster":   {"tip": "bool",  "alan": "ortam_hava_goster",
@@ -145,6 +148,10 @@ AYAR_KAYDI = {
                             "min": 0, "max": 20, "ad": "rahatsiz etmede biriken bildirim sayisi"},
     "wake_word_threshold": {"tip": "ondalik", "alan": "wake.threshold", "sonra": None,
                             "min": 0.1, "max": 0.95, "ad": "uyandirma hassasiyeti"},
+    "wake_word_onay_kare": {"tip": "int", "alan": "wake.onay", "sonra": None,
+                            "min": 1, "max": 5, "ad": "uyandirma onay karesi"},
+    "vad_konusma_esigi":   {"tip": "ondalik", "alan": "vad_konusma", "sonra": None,
+                            "min": 0, "max": 0.95, "ad": "konusma ayirt etme esigi"},
     "vad_threshold_mult":  {"tip": "ondalik", "alan": "vad_mult", "sonra": None,
                             "min": 1.2, "max": 6.0, "ad": "ses algilama esigi"},
     "follow_up_window":    {"tip": "ondalik", "alan": "follow_up_window", "sonra": None,
@@ -324,6 +331,12 @@ DEVICE_RATE = 16000          # AtomS3R I2S hizi
 # ses gonderilsin: 15 parca = 300 ms. Kullanici tam uyandirirken konusmaya
 # basladiysa ilk hece kaybolmasin diye; fazlasi oda gurultusu.
 ELLE_UYANMA_ONCESI_PARCA = 15
+# Wake word'de tetiklenme anindan ONCE gonderilecek ses: 60 parca = 1,2 sn.
+# "Hey Jarvis"in kendisi sigar, ondan onceki oda konusmasi gitmez.
+WAKE_ONCESI_PARCA = 60
+# Wake word aninda son ~1 sn'de gorulmesi gereken en dusuk konusma olasiligi.
+# Dusuk tutuldu: amac fisiltiyi elemek degil, tikirti/vurus sesini elemek.
+WAKE_KONUSMA_MIN = 0.3
 # Cihaz foto cekmeden once bu kadar sure canli onizleme gosteriyor (nisan).
 # "bak" bekleme suresine eklenir; firmware'deki KAMERA_HAZIRLIK_MS ile ayni.
 KAMERA_HAZIRLIK_SN = 2.0
@@ -538,7 +551,7 @@ def load_config() -> dict:
             "vad_silence_ms": int(o.get("vad_silence_ms", 700)),
             "vad_threshold_mult": float(o.get("vad_threshold_mult", 3.0)),
             "vad_min_speech_ms": int(o.get("vad_min_speech_ms", 160)),
-            "follow_up_window": float(o.get("follow_up_window", 60)),
+            "follow_up_window": float(o.get("follow_up_window", 10)),
             "prebuffer_ms": int(o.get("prebuffer_ms", 5000)),
             "min_utterance_ms": int(o.get("min_utterance_ms", 400)),
             "max_turn_ms": int(o.get("max_turn_ms", 15000)),
@@ -549,6 +562,7 @@ def load_config() -> dict:
                 "enabled": bool(o.get("wake_word_enabled", False)),
                 "model": o.get("wake_word_model", "hey_jarvis"),
                 "threshold": float(o.get("wake_word_threshold", 0.44)),
+                "onay_kare": int(o.get("wake_word_onay_kare", 2) or 1),
             },
             "home_assistant": {
                 "url": "http://supervisor/core",
@@ -741,6 +755,44 @@ class HomeAssistant:
             if self.katalog_sayi != onceki:
                 LOG.info("Katalog yenilendi: %d -> %d varlik",
                          onceki, self.katalog_sayi)
+
+    def servis_engeli(self, domain, service, entity_id, data) -> Optional[str]:
+        """Modelin istedigi servis cagrisi yapilabilir mi? Engel yoksa None.
+
+        Izinli liste eskiden yalnizca talimatta yaziyordu; model (ya da
+        yanlis tetiklenen bir tur) listede olmayan kilidi, alarmi ya da
+        shell_command'i cagirabiliyordu. Artik sinir burada: hedef mutlaka
+        modele gosterilen katalogda olmali.
+        """
+        domain, service = str(domain or ""), str(service or "")
+        if not (re.fullmatch(r"[a-z0-9_]+", domain)
+                and re.fullmatch(r"[a-z0-9_]+", service)):
+            return "gecersiz servis adi"
+        data = data if isinstance(data, dict) else {}
+        for alan in ("area_id", "device_id", "floor_id", "label_id", "target"):
+            if data.get(alan):
+                return f"{alan} ile toplu hedef verilemez, entity_id kullan"
+        hedef = []
+        for ham in (entity_id, data.get("entity_id")):
+            if isinstance(ham, str):
+                ham = ham.split(",")
+            hedef += [str(x).strip() for x in (ham or []) if str(x).strip()]
+        izinli = {satir.split(" = ", 1)[0]
+                  for satir in self.entity_catalog.splitlines()}
+        if not hedef:
+            # script.iyi_geceler gibi: servisin adi varligin kendisi.
+            if domain == "script" and f"script.{service}" in izinli:
+                return None
+            return "entity_id gerekli"
+        for e in hedef:
+            if e not in izinli:
+                return f"{e} izinli varlik listesinde yok"
+            ayni = e.split(".", 1)[0] == domain
+            genel = (domain == "homeassistant"
+                     and service in ("turn_on", "turn_off", "toggle"))
+            if not (ayni or genel):
+                return f"{domain}.{service} servisi {e} icin kullanilamaz"
+        return None
 
     async def call_service(self, domain: str, service: str,
                            entity_id: Optional[str], data: Optional[dict]):
@@ -1042,10 +1094,63 @@ SHOW_ON_PC_TOOL = {
 
 
 # ---------------------------------------------------------------- wake word
+class KonusmaOlcer:
+    """Sesin insan konusmasi olma olasiligi (Silero VAD, yerelde calisir).
+
+    Yalniz ses YUKSEKLIGINE bakan eski olcu tabak sesini ve oksurugu de
+    konusma sayiyordu. Model openwakeword paketiyle geliyor; paket yoksa
+    "hazir" False kalir ve kopru eski olcuyle calismaya devam eder.
+    """
+    KARE = 640                   # 40 ms @16 kHz
+
+    def __init__(self, pencere_kare: int):
+        self.vad = None
+        self._buf = bytearray()
+        self._son = collections.deque(maxlen=pencere_kare)
+        try:
+            from openwakeword.vad import VAD
+            self.vad = VAD()
+        except Exception as e:
+            LOG.warning("Konusma olcer yuklenemedi (%s) - yalniz ses "
+                        "seviyesine bakilacak", e)
+
+    @property
+    def hazir(self) -> bool:
+        return self.vad is not None
+
+    def besle(self, pcm16k: bytes) -> float:
+        """Sesi isler, penceredeki EN YUKSEK olasiligi doner."""
+        if self.vad is None:
+            return 1.0
+        self._buf.extend(pcm16k)
+        adim = self.KARE * 2
+        while len(self._buf) >= adim:
+            x = np.frombuffer(bytes(self._buf[:adim]), dtype=np.int16)
+            del self._buf[:adim]
+            try:
+                self._son.append(float(self.vad.predict(x, self.KARE)))
+            except Exception as e:
+                LOG.warning("Konusma olcer hatasi, kapatiliyor: %s", e)
+                self.vad = None
+                return 1.0
+        return max(self._son, default=0.0)
+
+    def reset(self):
+        self._buf.clear()
+        self._son.clear()
+        if self.vad is not None:
+            self.vad.reset_states()
+
+
 class WakeWord:
     def __init__(self, cfg: dict):
         self.enabled = bool(cfg.get("enabled", False))
         self.threshold = float(cfg.get("threshold", 0.6))
+        # Skor kac karede (80 ms) esigi gecsin. Gercek "Hey Jarvis" en az
+        # 3 kare suruyor (olculdu); tek karelik sicramalar yanlis alarm.
+        self.onay = max(1, int(cfg.get("onay_kare", 2) or 1))
+        self._gecen = collections.deque(maxlen=8)
+        self.olcer = None
         self.model_name = cfg.get("model", "hey_jarvis")
         self.model = None
         self._buf = bytearray()
@@ -1064,7 +1169,10 @@ class WakeWord:
                 LOG.warning("Wake word modeli indirilemedi (%s), yerel kopya deneniyor", e)
             self.model = Model(wakeword_models=[self.model_name],
                                inference_framework="onnx")
-            LOG.info("Wake word aktif: %s (esik %.2f)", self.model_name, self.threshold)
+            self.olcer = KonusmaOlcer(pencere_kare=25)      # ~1 sn
+            LOG.info("Wake word aktif: %s (esik %.2f, %d kare onay, konusma olcer %s)",
+                     self.model_name, self.threshold, self.onay,
+                     "acik" if self.olcer.hazir else "YOK")
         except ImportError as e:
             LOG.error("openwakeword kurulu degil (%s). Dockerfile'daki pip satirini "
                       "aktif edip add-on'u yeniden olustur. Wake word kapatildi.", e)
@@ -1088,11 +1196,21 @@ class WakeWord:
             except Exception as e:
                 LOG.warning("Wake word tahmin hatasi: %s", e)
                 return False
-            for _, v in scores.items():
-                if v > self._peak:
-                    self._peak = float(v)
-                if v >= self.threshold:
+            v = max((float(x) for x in scores.values()), default=0.0)
+            konusma = self.olcer.besle(chunk) if self.olcer else 1.0
+            self._peak = max(self._peak, v)
+            self._gecen.append(v >= self.threshold)
+            # Pencere onay+1 kare: arada tek karelik dusus gercek
+            # uyanmayi bozmasin.
+            sayi = sum(list(self._gecen)[-(self.onay + 1):])
+            if v >= self.threshold and (self.onay == 1 or sayi >= self.onay):
+                if konusma >= WAKE_KONUSMA_MIN:
+                    LOG.info("Wake word onaylandi: skor %.2f, konusma %.2f",
+                             v, konusma)
                     hit = True
+                else:
+                    LOG.info("Wake word REDDEDILDI: skor %.2f ama konusma "
+                             "yok (%.2f)", v, konusma)
         # Esik ayari icin: 3 saniyede bir en yuksek skoru bildir
         now = time.time()
         if now - self._peak_t >= 3.0:
@@ -1113,15 +1231,37 @@ class WakeWord:
             except Exception:
                 pass
         self._buf.clear()
+        self._gecen.clear()
+        if self.olcer is not None:
+            self.olcer.reset()
         self._peak = 0.0
 
 
 # ---------------------------------------------------------------- kopru
 class Bridge:
+    # Sinif duzeyinde varsayilanlar: __init__ calismadan da guvenli.
+    olcer = None                 # KonusmaOlcer (tur algilama)
+    vad_konusma = 0.5
+    _calma_bitis = 0.0           # gonderilen sesin cihazda tahmini bitisi
+    _cihaz_son = 0.0             # aktif cihazdan son mesaj (monotonic)
+    _cihaz_kimlik = None
+    cihaz_anahtari = ""
+    _yanit_istendi = False       # bu turda commit_turn yanit istedi mi
+    _oturum_onay = False         # session.updated geldi mi
+    _oturum_deneme = 0           # kacinci oturum ayari deneniyor
+    dokum_modeli = "gpt-transcribe"
+    gurultu_azaltma = "far_field"
+
     def __init__(self, cfg: dict):
+        self._yedekler = {}      # bagli ama aktif olmayan cihazlar: ws -> kimlik
+        self.cihaz_anahtari = str(cfg.get("cihaz_anahtari") or "").strip()
+        self.vad_konusma = float(cfg.get("vad_konusma_esigi", 0.5) or 0)
+        self.dokum_modeli = str(cfg.get("dokum_modeli") or "gpt-transcribe")
+        self.gurultu_azaltma = str(cfg.get("gurultu_azaltma") or "far_field")
         self.cfg = cfg
         self.ha = HomeAssistant(cfg["home_assistant"])
         self.wake = WakeWord(cfg.get("wake_word", {}))
+        self.olcer = KonusmaOlcer(pencere_kare=5)           # ~200 ms
         self.api_key = cfg["openai_api_key"]
         self.model = cfg.get("openai_model", "gpt-realtime-2.1")
         self.voice = cfg.get("voice", "marin")
@@ -1131,7 +1271,7 @@ class Bridge:
         self.vad_min_speech_ms = int(cfg.get("vad_min_speech_ms", 160))
         # Yanittan sonra bu kadar saniye daha dinler; kimse konusmazsa oturumu
         # kapatip wake word beklemeye doner. 0 = yanit biter bitmez uyu.
-        self.follow_up_window = float(cfg.get("follow_up_window", 60))
+        self.follow_up_window = float(cfg.get("follow_up_window", 10))
         # Dinleme penceresi ile OTURUM omru artik ayri. Pencere dolunca
         # sadece mikrofonu birakiyoruz (wake word bekleniyor); OpenAI
         # oturumu session_idle_timeout'a kadar acik kaliyor. Boylece kisa
@@ -1302,6 +1442,7 @@ class Bridge:
         self._ayar_gecmisi = []      # (ad, eski deger) - geri almak icin
         self.goz_renk  = self._renk_dogrula(cfg.get("yuz_goz_renk", ""), "goz")
         self.agiz_renk = self._renk_dogrula(cfg.get("yuz_agiz_renk", ""), "agiz")
+        self.imu_cift_tik = bool(cfg.get("imu_cift_tik_uyandir", False))
         self.ortam_hava_varlik = (cfg.get("ortam_hava_varlik") or "").strip()
         self.ortam_isi_varlik = (cfg.get("ortam_sicaklik_varlik") or "").strip()
         self.ortam_periyot = max(30, int(cfg.get("ortam_periyot_sn", 120) or 120))
@@ -1400,6 +1541,10 @@ class Bridge:
         try:
             async with self._gonderim:
                 await self.device.send(pcm16k)
+            # Ses gercek zamandan hizli gidiyor; cihaz onu daha uzun sure
+            # calacak. Takip suresi bu andan sonra baslamali.
+            self._calma_bitis = (max(self._calma_bitis, time.time())
+                                 + len(pcm16k) / (2 * DEVICE_RATE))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1419,15 +1564,139 @@ class Bridge:
         await self.send_device_text(msg)
         self._hass_durum_yayinla(value)
 
+    def _anahtar_gecerli(self, ws) -> bool:
+        if not self.cihaz_anahtari:
+            return True
+        istek = getattr(ws, "request", None)
+        basliklar = getattr(istek, "headers", None) or getattr(
+            ws, "request_headers", None) or {}
+        gelen = basliklar.get("Authorization") or ""
+        return hmac.compare_digest(gelen.encode("utf-8", "replace"),
+                                   ("Bearer " + self.cihaz_anahtari).encode())
+
     async def handle_device(self, ws):
-        if self.device is not None:
-            LOG.warning("Yeni cihaz baglandi, eskisi dusuruldu")
-        self.device = ws
+        if not self._anahtar_gecerli(ws):
+            LOG.warning("Cihaz REDDEDILDI (%s): cihaz_anahtari uyusmuyor. "
+                        "gizli.h icindeki BRIDGE_ANAHTAR ile ayni olmali.",
+                        ws.remote_address)
+            await ws.close(1008, "anahtar")
+            return
         LOG.info("Cihaz baglandi: %s", ws.remote_address)
+        if self.device is None:
+            await self._cihaz_etkin(ws, None)
+        else:
+            # Ayni cihaz mi yeniden baglandi, yoksa IKINCI bir cihaz mi?
+            # "hello" gelince belli oluyor (_yedek_hello). O ana kadar sesi
+            # islenmiyor: iki cihazin sesi tek akista karisiyordu.
+            self._yedekler[ws] = None
+        try:
+            async for msg in ws:
+                if ws is self.device:
+                    self._cihaz_son = time.monotonic()
+                    if isinstance(msg, bytes):
+                        await self.on_device_audio(msg)
+                    else:
+                        self._kimlik_oku(msg)
+                        await self.on_device_text(msg)
+                elif isinstance(msg, str):
+                    await self._yedek_mesaj(ws, msg)
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            LOG.info("Cihaz ayrildi: %s", ws.remote_address)
+            self._yedekler.pop(ws, None)
+            # Yalniz AKTIF cihaz ayrilinca oturumu kapat. Eskiden herhangi
+            # bir baglanti kapaninca aktif cihazin oturumu da oluyordu.
+            if self.device is ws:
+                self.device = None
+                self._hass_durum_yayinla()
+                await self.close_openai()
+                if self.device is None and self._yedekler:
+                    yeni, kimlik = next(iter(self._yedekler.items()))
+                    LOG.info("Yedekteki cihaz aktif oldu: %s", yeni.remote_address)
+                    await self._cihaz_etkin(yeni, kimlik)
+
+    def _kimlik_oku(self, raw: str):
+        if self._cihaz_kimlik is not None:
+            return
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if isinstance(d, dict) and d.get("type") == "hello":
+            self._cihaz_kimlik = d.get("kimlik") or None
+
+    async def _yedek_mesaj(self, ws, raw: str):
+        """Aktif olmayan cihazdan gelen metin: yalniz tanisma ve uyandirma."""
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(d, dict):
+            return
+        t = d.get("type")
+        if t == "hello":
+            kimlik = d.get("kimlik") or None
+            self._yedekler[ws] = kimlik
+            if kimlik and self._cihaz_kimlik:
+                ayni = kimlik == self._cihaz_kimlik
+            else:
+                # Eski firmware kimlik yollamiyor. Ayni adresten geliyorsa ve
+                # eski baglanti susmussa ayni cihaz yeniden baglanmistir.
+                # Susma sarti onemli: Docker agi iki cihazi ayni adresle
+                # gosterebiliyor, yasayan baglantiyi dusurmek istemiyoruz.
+                ayni = (self.device is not None
+                        and ws.remote_address[0] == self.device.remote_address[0]
+                        and time.monotonic() - self._cihaz_son > 1.5)
+            if self.device is None or ayni:
+                await self._cihaz_devral(ws, "yeniden baglandi")
+                await self.on_device_text(raw)
+            else:
+                LOG.warning("IKINCI cihaz bagli (%s) - beklemede, sesi "
+                            "islenmiyor. Ona gecmek icin cihazin kendisinden "
+                            "uyandir (uzun basma).", ws.remote_address)
+                try:
+                    await ws.send(json.dumps({"type": "state", "value": "sleep"}))
+                except Exception:
+                    pass
+        elif t == "wake" and not self._turn_starting:
+            await self._cihaz_devral(ws, "uyandirildi")
+            await self.on_device_text(raw)
+
+    async def _cihaz_devral(self, ws, neden: str):
+        """Aktifligi ws'e gecirir. Eski cihaz yasiyorsa beklemeye alinir."""
+        eski, eski_kimlik = self.device, self._cihaz_kimlik
+        kimlik = self._yedekler.pop(ws, None)
+        LOG.info("Aktif cihaz: %s (%s)", ws.remote_address, neden)
+        await self.close_openai()
+        if eski is not None and eski is not ws:
+            if neden == "yeniden baglandi":
+                asyncio.create_task(eski.close())
+            else:
+                self._yedekler[eski] = eski_kimlik
+                try:
+                    await eski.send(json.dumps({"type": "state", "value": "sleep"}))
+                except Exception:
+                    pass
+        await self._cihaz_etkin(ws, kimlik)
+
+    async def _cihaz_etkin(self, ws, kimlik):
+        self._yedekler.pop(ws, None)
+        self.device = ws
+        self._cihaz_kimlik = kimlik
+        self._cihaz_son = time.monotonic()
+        self._calma_bitis = 0.0
+        # Onceki cihazin sesi ve gurultu tabani bu cihaza ait degil.
+        self._prebuf.clear()
+        self._lvl_hist.clear()
+        self._dinleme_kapali = False
+        self.wake.reset()
+        self._reset_vad()
         self._hass_durum_yayinla()
         await self.set_state("idle", "neutral")
         # Renkler once gitsin: cihaz ilk kareyi dogru renkte cizsin.
         asyncio.create_task(self._renk_gonder())
+        asyncio.create_task(self._jest_gonder())
         asyncio.create_task(self._dans_ayar_gonder())
         if self.timers_on:
             await self._timer_ekrani_guncelle(zorla=True)
@@ -1440,20 +1709,6 @@ class Bridge:
             # devam eder ve ayar ancak cihaz yeniden baslayinca islerdi.
             # dk=-1 "saati unut" demek; cihaz yuze geri doner.
             asyncio.create_task(self._ortam_kapat())
-        try:
-            async for msg in ws:
-                if isinstance(msg, bytes):
-                    await self.on_device_audio(msg)
-                else:
-                    await self.on_device_text(msg)
-        except websockets.ConnectionClosed:
-            pass
-        finally:
-            LOG.info("Cihaz ayrildi")
-            if self.device is ws:
-                self.device = None
-                self._hass_durum_yayinla()
-            await self.close_openai()
 
     async def on_device_text(self, raw: str):
         try:
@@ -1989,6 +2244,8 @@ class Bridge:
         sonra = k.get("sonra")
         if sonra == "renk":
             await self._renk_gonder()
+        elif sonra == "jest":
+            await self._jest_gonder()
         elif sonra == "ortam":
             if self.ortam_on:
                 await self._ortam_gonder(zorla=True)
@@ -2291,12 +2548,23 @@ class Bridge:
             self._lvl_aralik = 0
             self._lvl_kesik = False
 
+    def _konusma_mu(self, pcm: bytes, lvl: float) -> bool:
+        """Bu parca konusma mi: hem yeterince yuksek hem insan sesine benziyor."""
+        yuksek = lvl > self._threshold()
+        if self.olcer is None or not self.olcer.hazir or self.vad_konusma <= 0:
+            return yuksek
+        olasilik = self.olcer.besle(pcm)
+        # Konusma basladiktan sonra esigi gevset: cumle ortasindaki sessiz
+        # unsuzler turu erken bitirmesin.
+        esik = self.vad_konusma * (0.7 if self._in_speech else 1.0)
+        return yuksek and olasilik >= esik
+
     async def _vad_step(self, pcm: bytes, lvl: float):
         """20 ms'lik parcaya bakarak konusma basladi/bitti kararini verir."""
         ms = 1000 * (len(pcm) // 2) // DEVICE_RATE
         threshold = self._threshold()
 
-        if lvl > threshold:
+        if self._konusma_mu(pcm, lvl):
             self._speech_ms += ms
             self._silence_ms = 0
             self._turn_speech_ms += ms
@@ -2309,9 +2577,9 @@ class Bridge:
                 self._sleep_at = time.time() + max(self.follow_up_window, 8.0)
                 LOG.info("Konusma basladi (seviye %.0f, esik %.0f)", lvl, threshold)
                 await self.set_state("listening")
-                # Konusmanin ilk hecesi kaybolmasin diye son ~300 ms'i de yolla.
+                # Konusmanin ilk hecesi kaybolmasin diye son ~500 ms'i de yolla.
                 # (Bu paket de tamponda oldugu icin asagida tekrar gonderilmiyor.)
-                await self._flush_prebuffer(15)
+                await self._flush_prebuffer(25)
                 return
         else:
             self._speech_ms = max(0, self._speech_ms - ms)
@@ -2377,7 +2645,11 @@ class Bridge:
 
         LOG.info("Konusma bitti (%d ms), yanit isteniyor", spoken)
         self._arac_devam_sayac = 0
+        self._yanit_istendi = True
         self.last_activity = time.time()
+        # Uzun konusmada sayac coktan gecmis olabilir; yanit baslayana kadar
+        # nobetci dinlemeyi kapatmasin.
+        self._yanit_bekle()
         await self.set_state("thinking")
         try:
             await self.oai.send(json.dumps({"type": "input_audio_buffer.commit"}))
@@ -2412,6 +2684,7 @@ class Bridge:
                 LOG.info("Wake word yakalandi (seviye %.0f, esik %.0f)",
                          lvl, self._threshold())
                 self._turn_starting = True
+                self._uyanma_isareti = self._prebuf_sayac
                 asyncio.create_task(self._start_turn_bg("wake word"))
             return
         if self.speaking or self._response_active:
@@ -2707,6 +2980,16 @@ class Bridge:
         LOG.info("Yuz renkleri gonderildi: goz=%s  agiz=%s",
                  self.goz_renk or "(varsayilan)",
                  self.agiz_renk or "(goz ile ayni)")
+
+    async def _jest_gonder(self):
+        """IMU jest ayarlarini cihaza bildirir. Her baglantida yollaniyor;
+        cihaz ayni degeri tekrar aldiginda flash'a yazmiyor."""
+        if self.device is None:
+            return
+        await self.send_device_text({"type": "jest",
+                                     "cift_tik": self.imu_cift_tik})
+        LOG.info("IMU jest ayari gonderildi: cift tik ile uyandirma = %s",
+                 "acik" if self.imu_cift_tik else "kapali")
 
     async def _ortam_kapat(self):
         """Cihaza 'saat ekranini unut' der. Ayar kapatildiginda cagriliyor."""
@@ -3022,10 +3305,22 @@ class Bridge:
         self._turn_open = False
         self._turn_speech_ms = 0
         self._turn_ms = 0
+        if self.olcer is not None:
+            self.olcer.reset()
 
     def _arm_sleep(self):
-        """Yanit bitti; bu kadar sn icinde konusan olmazsa oturumu kapat."""
-        self._sleep_at = time.time() + self.follow_up_window
+        """Yanit bitti; bu kadar sn icinde konusan olmazsa dinlemeyi birak.
+
+        Sure, sesin CIHAZDA BITTIGI andan sayiliyor: OpenAI sesi gercek
+        zamandan hizli yolluyor, response.done geldiginde cihaz hala
+        konusuyor olabiliyor.
+        """
+        self._sleep_at = (max(time.time(), self._calma_bitis)
+                          + self.follow_up_window)
+
+    def _yanit_bekle(self):
+        """response.create gonderildi; response.created gelene kadar pay ver."""
+        self._sleep_at = time.time() + max(self.follow_up_window, 15.0)
 
     async def dinlemeyi_durdur(self, reason: str):
         """Mikrofonu birakir ama OTURUMU ACIK TUTAR.
@@ -3148,6 +3443,8 @@ class Bridge:
             except Exception:
                 pass
         self._reset_vad()
+        self._yanit_istendi = False
+        self._calma_bitis = 0.0              # uyandirma cihazin tamponunu bosaltti
         self._out_carry = b""
         self._arac_devam = False             # onceki oturumdan kalmasin
         self._arac_devam_sayac = 0
@@ -3156,26 +3453,24 @@ class Bridge:
         # sayac bos ya da gecmiste kalirsa oturumu daha dogmadan olduruyor.
         self._sleep_at = time.time() + max(self.follow_up_window, 8.0)
         self.up = Resampler(DEVICE_RATE, OAI_RATE)
-        # Wake word'de tamponun tamami gidiyor: "Hey Jarvis" ve hemen
-        # ardindan soylenenler orada (AtomS3R'da boyle calisiyor, dokunmadik).
-        # ELLE uyandirmada ise uyandirma anindan onceki saniyeler kullanici
-        # konusmaya niyet etmeden onceki ODA GURULTUSU. 3 sn gurultu gonderince
-        # model onu yorumlamaya calisiyor: "Thanks for watching, please don't
-        # forget to like..." (bilinen bir transkripsiyon hayali) ve ardindan
-        # alakasiz bir cevap. Oturum acilirken (~1 sn) gelen ses yine
-        # gidiyor; sadece oncesi kirpiliyor.
-        if kaynak != "wake word" and self._uyanma_isareti is not None:
-            sonra = max(0, self._prebuf_sayac - self._uyanma_isareti)
-            await self._flush_prebuffer(sonra + ELLE_UYANMA_ONCESI_PARCA)
-        else:
-            await self._flush_prebuffer()
+        # Uyandirma anindan ONCEKI oda sesi modele gitmiyor: model gurultuyu
+        # yorumlamaya calisip alakasiz cevap veriyordu. Wake word'de "Hey
+        # Jarvis"in sigacagi kadar, elle uyandirmada kisa bir pay kaliyor.
+        # Uyandirmadan SONRA (oturum acilirken) soylenenlerin tamami gidiyor.
+        oncesi = (WAKE_ONCESI_PARCA if kaynak == "wake word"
+                  else ELLE_UYANMA_ONCESI_PARCA)
+        isaret = self._uyanma_isareti
         self._uyanma_isareti = None
+        if isaret is None:
+            isaret = self._prebuf_sayac
+        await self._tamponu_isle(max(0, self._prebuf_sayac - isaret), oncesi)
         # Wake word sesi zaten tampondan gonderildi. Turu zorla "konusuluyor"
         # saymiyoruz: ortam gurultusu esigin uzerindeyse tur hic kapanmiyordu.
         # Kullanici devam ederse VAD kendisi yakalar; hic konusmazsa asagidaki
         # sayac cihazi uykuya dondurur.
-        self._sleep_at = time.time() + max(self.follow_up_window, 8.0)
-        await self.set_state("listening")
+        if not self._yanit_istendi:
+            self._sleep_at = time.time() + max(self.follow_up_window, 8.0)
+            await self.set_state("listening")
 
     async def _yaniti_kes(self, kaynak: str):
         """Uretilmekte olan yaniti durdurur ve cihazin tamponunu bosaltir.
@@ -3198,6 +3493,7 @@ class Bridge:
             LOG.warning("Yanit kesilemedi (%s): %s", kaynak, e)
             return
         self._response_active = False
+        self._calma_bitis = 0.0
         await self.send_device_text({"type": "clear_audio"})
         await self.set_state("listening")
         LOG.info("Yanit kesildi (%s)", kaynak)
@@ -3276,6 +3572,57 @@ class Bridge:
             # kare "birisi bekliyor" sanilip konusmaya hic girmez.
             self._kare_olay = None
 
+    async def _tamponu_isle(self, sonra: int, oncesi: int):
+        """Oturum acilirken biriken sesi yollar VE konusma algilamadan gecirir.
+
+        Eskiden bu ses yalnizca yollaniyordu. Komut oturum acilirken soylenip
+        bittiyse ("Hey Jarvis isigi ac") kimse yanit istemiyor, cihaz sessiz
+        kaliyordu. Artik konusma basi/sonu burada da isaretleniyor; cumle
+        yarimsa canli ses kaldigi yerden devam ediyor.
+        """
+        if self.oai is None:
+            return
+        parcalar = list(self._prebuf)[-(sonra + oncesi):] if sonra + oncesi else []
+        self._prebuf.clear()
+        ilk_yeni = max(0, len(parcalar) - sonra)
+        yollanan = 0
+        i = 0
+        while i < len(parcalar):
+            pcm = parcalar[i]
+            await self._send_audio(pcm)
+            yollanan += 1
+            if i >= ilk_yeni:
+                self._tampon_vad(pcm)
+            i += 1
+            if i == len(parcalar) and self._prebuf:
+                # Biz yollarken cihazdan yeni ses geldi; onu da sirayla isle.
+                parcalar.extend(self._prebuf)
+                self._prebuf.clear()
+        LOG.info("Tampondan %d ms ses gonderildi (%d ms'i uyandirma sonrasi)",
+                 yollanan * 20, (yollanan - ilk_yeni) * 20)
+        if self._in_speech and self._silence_ms >= self.vad_silence_ms:
+            self._in_speech = False
+            self._speech_ms = self._silence_ms = self._turn_ms = 0
+            await self.commit_turn()
+
+    def _tampon_vad(self, pcm: bytes):
+        """_vad_step'in sayac kismi; ses zaten gonderildigi icin yollamaz."""
+        ms = 1000 * (len(pcm) // 2) // DEVICE_RATE
+        x = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
+        lvl = float(np.abs(x).mean()) if x.size else 0.0
+        if self._konusma_mu(pcm, lvl):
+            self._speech_ms += ms
+            self._turn_speech_ms += ms
+            self._silence_ms = 0
+            if self._speech_ms >= self.vad_min_speech_ms:
+                self._in_speech = True
+        else:
+            self._speech_ms = max(0, self._speech_ms - ms)
+            if self._in_speech:
+                self._silence_ms += ms
+        if self._in_speech:
+            self._turn_ms += ms
+
     async def _flush_prebuffer(self, max_chunks: Optional[int] = None):
         """Oturum acilmadan onceki son saniyeleri modele geriye donuk gonderir."""
         if self.oai is None or not self._prebuf:
@@ -3332,20 +3679,41 @@ class Bridge:
                         "artir, yoksa wake word sonrasi soylenenlerin basi kaybolur.")
         self.up = Resampler(DEVICE_RATE, OAI_RATE)
         self.down = Resampler(OAI_RATE, DEVICE_RATE)
-        await self.oai.send(json.dumps({
+        self._oturum_onay = False
+        self._oturum_deneme = 0
+        await self.oai.send(json.dumps(self._oturum_ayari()))
+        self.oai_task = asyncio.create_task(self.openai_reader())
+
+    # Yeni ses secenekleri hesapta ya da modelde desteklenmiyorsa sunucu
+    # oturum ayarinin TAMAMINI reddeder: talimat da araclar da gitmemis olur.
+    # O yuzden reddedilince sirayla daha sade ayar deneniyor.
+    OTURUM_DENEME_SON = 3
+
+    def _oturum_ayari(self) -> dict:
+        n = self._oturum_deneme
+        giris = {
+            "format": {"type": "audio/pcm", "rate": OAI_RATE},
+            # Konusma basi/sonunu koprude kendimiz olcuyoruz (_vad_step);
+            # sunucu VAD'i kapali.
+            "turn_detection": None,
+        }
+        if n == 0 and self.gurultu_azaltma in ("far_field", "near_field"):
+            giris["noise_reduction"] = {"type": self.gurultu_azaltma}
+        if n < 2:
+            giris["transcription"] = {"model": self.dokum_modeli}
+            if n == 0 and self.dokum_modeli == "gpt-transcribe":
+                giris["transcription"]["languages"] = ["tr", "en"]
+        elif n == 2:
+            giris["transcription"] = {"model": "whisper-1"}
+        # n == 3: dokum yok; gecmis bos kalir ama asistan calisir.
+        return {
             "type": "session.update",
             "session": {
                 "type": "realtime",
                 "instructions": self.system_prompt(),
                 "output_modalities": ["audio"],
                 "audio": {
-                    "input": {
-                        "format": {"type": "audio/pcm", "rate": OAI_RATE},
-                        # Konusma basi/sonunu koprude kendimiz olcuyoruz (asagida
-                        # _vad_step); sunucu VAD'i kapali.
-                        "turn_detection": None,
-                        "transcription": {"model": "whisper-1"},
-                    },
+                    "input": giris,
                     "output": {
                         "format": {"type": "audio/pcm", "rate": OAI_RATE},
                         "voice": self.voice,
@@ -3354,8 +3722,31 @@ class Bridge:
                 "tools": self.tools,
                 "tool_choice": "auto",
             },
-        }))
-        self.oai_task = asyncio.create_task(self.openai_reader())
+        }
+
+    async def _oturum_koptu(self, ws):
+        """Baglanti bizim istegimiz disinda bitti: durumu TAMAMEN sifirla.
+
+        speaking/_response_active takili kalirsa sonraki oturumda gelen ses
+        hic islenmiyor, cihaz sagir gorunuyordu.
+        """
+        if self.oai is not ws:
+            return                       # yerine yenisi acilmis bile
+        self.oai = None
+        self.oai_task = None
+        self.speaking = False
+        self._response_active = False
+        self._arac_devam = False
+        self._sleep_now = False
+        self._proaktif_bekleyen = None
+        self._session_at = 0.0
+        self._sleep_at = None
+        self._eslik_at = None
+        self._dinleme_kapali = False
+        self._out_carry = b""
+        self._reset_vad()
+        self.wake.reset()
+        await self.set_state("sleep", "neutral")
 
     async def close_openai(self):
         if self.oai_task:
@@ -3385,23 +3776,34 @@ class Bridge:
             LOG.info("OpenAI oturumu kapatildi")
 
     async def openai_reader(self):
+        ws = self.oai
         try:
-            async for raw in self.oai:
-                await self.on_openai_event(json.loads(raw))
+            async for raw in ws:
+                try:
+                    await self.on_openai_event(json.loads(raw))
+                except (asyncio.CancelledError, websockets.ConnectionClosed):
+                    raise
+                except Exception as e:
+                    # Tek bozuk olay oturumu oldurmesin.
+                    LOG.exception("OpenAI olayi islenemedi: %s", e)
         except asyncio.CancelledError:
             raise
         except websockets.ConnectionClosed:
-            LOG.info("OpenAI baglantisi kapandi")
-            self.oai = None
+            pass
         except Exception as e:
             LOG.exception("OpenAI okuma hatasi: %s", e)
+        LOG.info("OpenAI baglantisi kapandi")
+        await self._oturum_koptu(ws)
 
     async def on_openai_event(self, ev: dict):
         t = ev.get("type", "")
         if t not in ("response.output_audio.delta", "response.audio.delta"):
             LOG.info("OAI olay: %s", t)          # teshis: sunucu ne diyor
 
-        if t == "response.created":
+        if t == "session.updated":
+            self._oturum_onay = True
+
+        elif t == "response.created":
             self._response_active = True
 
         elif t == "input_audio_buffer.speech_started":
@@ -3472,6 +3874,7 @@ class Bridge:
                 if self._arac_devam_sayac <= ARAC_DEVAM_AZAMI:
                     LOG.info("Arac sonucu icin yanit isteniyor (%d)",
                              self._arac_devam_sayac)
+                    self._yanit_bekle()
                     await self.oai.send(json.dumps({"type": "response.create"}))
                     await self.set_state("thinking")
                     return
@@ -3481,7 +3884,7 @@ class Bridge:
             if self._sleep_now:
                 self._sleep_now = False
                 # Veda cumlesinin sesi cihazda bitsin diye kisa bekleme.
-                self._sleep_at = time.time() + 1.5
+                self._sleep_at = max(time.time(), self._calma_bitis) + 1.5
                 await self.set_state("idle", "neutral")
             elif self.follow_up_window <= 0:
                 await self.go_to_sleep("takip suresi 0")
@@ -3494,6 +3897,14 @@ class Bridge:
 
         elif t == "error":
             LOG.error("OpenAI hata: %s", json.dumps(ev)[:500])
+            param = str((ev.get("error") or {}).get("param") or "")
+            if (not self._oturum_onay and param.startswith("session")
+                    and self._oturum_deneme < self.OTURUM_DENEME_SON):
+                self._oturum_deneme += 1
+                LOG.warning("Oturum ayari reddedildi, daha sade ayar "
+                            "deneniyor (%d)", self._oturum_deneme)
+                await self.oai.send(json.dumps(self._oturum_ayari()))
+                return
             await self.set_state("error")
 
     def _kullanim_dosyasi(self) -> str:
@@ -3584,10 +3995,17 @@ class Bridge:
         LOG.info("Tool: %s %s", name, args)
         try:
             if name == "ha_call_service":
-                result = await self.ha.call_service(args.get("domain", ""),
-                                                    args.get("service", ""),
-                                                    args.get("entity_id"),
-                                                    args.get("data"))
+                engel = self.ha.servis_engeli(
+                    args.get("domain"), args.get("service"),
+                    args.get("entity_id"), args.get("data"))
+                if engel:
+                    LOG.warning("Servis cagrisi ENGELLENDI: %s", engel)
+                    result = {"error": engel}
+                else:
+                    result = await self.ha.call_service(args.get("domain", ""),
+                                                        args.get("service", ""),
+                                                        args.get("entity_id"),
+                                                        args.get("data"))
                 if isinstance(result, dict) and result.get("ok"):
                     await self.set_state("success")   # kisa yesil onay
             elif name == "bak":

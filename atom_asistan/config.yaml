@@ -1,5 +1,5 @@
 name: Atom Asistan Bridge
-version: "1.21.4"
+version: "1.23.0"
 slug: atom_asistan
 description: AtomS3R sesli asistan koprusu - OpenAI Realtime + Home Assistant kontrolu
 arch:
@@ -21,6 +21,14 @@ options:
   openai_api_key: ""
   openai_model: gpt-realtime-2.1
   voice: marin
+  # Konusmanin yaziya dokumu (gecmis ve log icin). whisper-1
+  # 26 Subat 2027'de kapaniyor.
+  dokum_modeli: gpt-transcribe
+  # OpenAI tarafinda gurultu azaltma. Masada/uzakta duran cihaz: far_field.
+  gurultu_azaltma: far_field
+  # Doluysa yalniz ayni anahtari yollayan cihaz baglanabilir. ONCE cihazda
+  # gizli.h'ye BRIDGE_ANAHTAR ekleyip yukle, SONRA burayi doldur.
+  cihaz_anahtari: ""
   # Oturumu acik tutmak BEDAVA (ses gonderilmedikce token yazmaz) ama
   # OpenAI'nin prompt onbellegini canli tutar: onbellekli metin girisi
   # 10 kat ucuz. Kisa tutmak her uyanista tam fiyat odemek demek.
@@ -28,7 +36,12 @@ options:
   vad_silence_ms: 700
   vad_threshold_mult: 2.0
   vad_min_speech_ms: 160
-  follow_up_window: 60
+  # Ses insan konusmasina ne kadar benzemeli (0-1). Tabak sesi, oksuruk ve
+  # tikirti komut sayilmasin diye. Seni duymuyorsa dusur; 0 = kapali.
+  vad_konusma_esigi: 0.5
+  # Yanitin SESI BITTIKTEN sonra wake word'suz kac saniye dinlensin.
+  # Uzun tutmak odadaki konusmalarin komut sanilmasi demek.
+  follow_up_window: 10
   prebuffer_ms: 5000
   min_utterance_ms: 400
   max_turn_ms: 15000
@@ -57,6 +70,9 @@ options:
   wake_word_enabled: true
   wake_word_model: hey_jarvis
   wake_word_threshold: 0.44
+  # Skor kac karede (80 ms) esigi gecince uyansin. 1 = eski davranis.
+  # Yanlis uyanma surerse 3 yap; esigi yukseltmekten once bunu dene.
+  wake_word_onay_kare: 2
   instructions: ""
   log_level: info
   # --- Kisisel hafiza -------------------------------------------------
@@ -133,6 +149,14 @@ options:
   yuz_goz_renk: "#5EE8E0"
   # Agiz rengi. Bos birakirsan gozle ayni renk kullanilir.
   yuz_agiz_renk: ""
+  # --- IMU jestleri -----------------------------------------------------
+  # Cihaza iki kez vurarak uyandirma. VARSAYILAN KAPALI: algilama ivme
+  # buyuklugune bakiyor ve cihazi eline almak (yukari hizlanma + yavaslama)
+  # cift tik gibi okunuyor, cihaz her kaldirista uyaniyordu. Acarsan masaya
+  # iki kez vurmak "Hey Jarvis" demeden uyandirir.
+  # Ekrana basarak rahatsiz etme ve uzun basarak uyandirma bundan BAGIMSIZ,
+  # her zaman calisir.
+  imu_cift_tik_uyandir: false
   # --- Dans ------------------------------------------------------------
   # Odada muzik calarken cihaz tempoyu bulup sallanir. Algilama cihazda
   # yapilir; ne OpenAI'ye ne HA'ya bir sey gitmez. Yalniz cihaz BOSTAYKEN
@@ -177,10 +201,14 @@ schema:
   openai_api_key: str
   openai_model: str
   voice: list(alloy|ash|ballad|coral|echo|sage|shimmer|verse|marin|cedar)
+  dokum_modeli: str?
+  gurultu_azaltma: list(far_field|near_field|kapali)?
+  cihaz_anahtari: password?
   session_idle_timeout: int(5,600)
   vad_silence_ms: int(200,3000)
   vad_threshold_mult: float
   vad_min_speech_ms: int(40,1000)
+  vad_konusma_esigi: float(0,0.95)?
   follow_up_window: float
   prebuffer_ms: int(500,15000)
   min_utterance_ms: int(0,3000)
@@ -200,6 +228,7 @@ schema:
   wake_word_enabled: bool
   wake_word_model: list(hey_jarvis|alexa|hey_mycroft|ok_nabu)
   wake_word_threshold: float
+  wake_word_onay_kare: int(1,5)?
   instructions: str?
   log_level: list(debug|info|warning|error)
   hafiza:
@@ -231,6 +260,7 @@ schema:
   ortam_periyot_sn: int(30,900)
   yuz_goz_renk: str?
   yuz_agiz_renk: str?
+  imu_cift_tik_uyandir: bool?
   dans_enabled: bool
   dans_teshis: bool
   eslik_dakika: int(0,240)

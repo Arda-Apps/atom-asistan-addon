@@ -66,3 +66,16 @@ depoya 404 döner.
 | `SUPERVISOR_TOKEN yok` | `config.yaml`'da `homeassistant_api: true` eksik. |
 | `OpenAI hata: ...` | Anahtar geçersiz, bakiye bitmiş veya model adı yanlış. |
 | `Cihaz baglandi` görünmüyor | Firmware'deki `BRIDGE_HOST` yanlış ya da cihaz WiFi'ye bağlanmamış. |
+
+## 1.23.0 ayarları
+
+| Ayar | Açıklama |
+|---|---|
+| `wake_word_onay_kare` | Uyanma skoru kaç karede (80 ms) eşiği geçmeli. Varsayılan 2. Yanlış uyanma sürerse 3 yap. |
+| `vad_konusma_esigi` | Sesin insan konuşmasına benzeme eşiği (0-1). Seni duymuyorsa düşür, 0 kapatır. |
+| `follow_up_window` | Yanıtın sesi bittikten sonra wake word'süz dinleme süresi. Önerilen 10. Eski kurulumda kayıtlı değer korunur, elle değiştir. |
+| `dokum_modeli` | Konuşma dökümü modeli. `whisper-1` 26 Şubat 2027'de kapanıyor. |
+| `gurultu_azaltma` | `far_field`, `near_field` ya da `kapali`. |
+| `cihaz_anahtari` | Doluysa yalnız aynı anahtarı (`gizli.h` içinde `BRIDGE_ANAHTAR`) yollayan cihaz bağlanır. Önce cihaza yükle, sonra burayı doldur. |
+
+Asistan yalnızca kendisine verilen varlık listesindeki cihazları kontrol edebilir. Aynı anda tek cihaz aktiftir; ikinci cihaz beklemede kalır ve ondan uyandırınca aktif olur.
